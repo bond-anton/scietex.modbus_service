@@ -178,7 +178,95 @@ def read_modbus_config(conf_dir: Path | None, *, create_default: bool = True) ->
         ) from exc
 
 
-def to_gateway_config(settings: ModbusServiceSettings) -> GatewayConfig:
+def _device_config(device_id: int, device: ModbusDeviceSettings) -> GatewayDeviceConfig:
+    """Build one gateway device entry, validating its plugin references.
+
+    The device id is the settings dict key, not a field, so it is threaded in
+    here to satisfy the gateway's ``key == device.device_id`` invariant.
+    `GatewayDeviceConfig.__post_init__` is the validation point: it raises for
+    an out-of-range id or an unresolvable framer/decoder/pdu/translator.
+    """
+    return GatewayDeviceConfig(
+        device_id=device_id,
+        framer=device.framer,
+        decoder=device.decoder,
+        pdus=device.pdus,
+        translator=device.translator,
+    )
+
+
+def build_device_configs(settings: ModbusServiceSettings) -> tuple[dict[int, GatewayDeviceConfig], list[tuple[int, str]]]:
+    """Build the device table device by device, isolating per-device failures.
+
+    Constructing the whole table through `to_gateway_config` is all-or-nothing:
+    one unresolvable plugin reference aborts the conversion, so a live reload
+    could not report the bad entry while still applying the good ones. This
+    variant validates each device independently. A failing device is returned
+    in the error list and omitted from the table; the caller decides whether to
+    keep its previously-running runtime.
+
+    Args:
+        settings: The service settings whose ``devices`` map is converted.
+
+    Returns:
+        A ``(devices, errors)`` pair: the successfully built table keyed by
+        device id, and ``(device_id, reason)`` for every device that failed.
+    """
+    devices: dict[int, GatewayDeviceConfig] = {}
+    errors: list[tuple[int, str]] = []
+    for device_id, device in settings.devices.items():
+        try:
+            devices[device_id] = _device_config(device_id, device)
+        except Exception as exc:
+            # A bad device must not take the rest of the table down with it;
+            # plugin resolution can raise import errors as well as gateway errors.
+            errors.append((device_id, str(exc)))
+    return devices, errors
+
+
+def serial_connection_differs(desired, live) -> bool:
+    """Whether two serial configs differ in a field the gateway opens the port with.
+
+    ``ModbusSerialConnectionConfig`` does not implement value equality: two
+    structurally identical instances compare unequal, so ``==`` would report a
+    difference on every comparison. Only the fields the bus is opened with are
+    compared.
+    """
+    fields = ("port", "baudrate", "bytesize", "parity", "stopbits", "timeout")
+    return any(getattr(desired, name, None) != getattr(live, name, None) for name in fields)
+
+
+#: Gateway fields baked in at construction that a device-table reload cannot
+#: swap: the bus, the listener, the default framer, the unknown-device policy,
+#: the retry count, and the circuit breaker are all captured by the running
+#: gateway. They stay restart-required.
+_RESTART_REQUIRED_FIELDS = ("host", "port", "default_framer", "allow_unknown_devices", "bus_retries")
+
+
+def pending_restart_fields(desired: GatewayConfig, live: GatewayConfig) -> list[str]:
+    """Name the settings ``desired`` changes that the running gateway has not picked up.
+
+    Shared by telemetry (which reports the list to the UI) and the live reload
+    (which applies the device table and must report the remainder). A device
+    entry that differs keeps ``"devices"`` in the list, so a reload that could
+    not construct one device still surfaces the unapplied part instead of
+    reporting a clean swap.
+    """
+    pending = [name for name in _RESTART_REQUIRED_FIELDS if getattr(desired, name) != getattr(live, name)]
+    if desired.devices != live.devices:
+        pending.append("devices")
+    if serial_connection_differs(desired.serial, live.serial):
+        pending.append("serial")
+    if desired.circuit_breaker != live.circuit_breaker:
+        pending.append("circuit_breaker")
+    return pending
+
+
+def to_gateway_config(
+    settings: ModbusServiceSettings,
+    *,
+    devices: dict[int, GatewayDeviceConfig] | None = None,
+) -> GatewayConfig:
     """Convert service settings into a `GatewayConfig` for the gateway core.
 
     The device id is taken from each dict key so the gateway's invariant
@@ -194,12 +282,17 @@ def to_gateway_config(settings: ModbusServiceSettings) -> GatewayConfig:
 
     Args:
         settings: The service settings to convert.
+        devices: Pre-built device table to use instead of converting
+            ``settings.devices``. Live reload passes the per-device tolerant
+            result of `build_device_configs` so an already-reported bad device
+            does not fail the whole conversion, while the global settings are
+            still validated by `GatewayConfig`.
 
     Returns:
         A `GatewayConfig` ready for `ModbusGateway`.
 
     Raises:
-        GatewayConfigError: If ``settings.port is None``.
+        GatewayConfigError: If ``settings.port is None`` or a global setting is invalid.
     """
     if settings.port is None:
         raise GatewayConfigError("Cannot build a gateway config: settings.port is None (no TCP listener to bind)")
@@ -211,16 +304,8 @@ def to_gateway_config(settings: ModbusServiceSettings) -> GatewayConfig:
         stopbits=settings.serial.stopbits,
         timeout=settings.serial.timeout,
     )
-    devices = {
-        device_id: GatewayDeviceConfig(
-            device_id=device_id,
-            framer=device.framer,
-            decoder=device.decoder,
-            pdus=device.pdus,
-            translator=device.translator,
-        )
-        for device_id, device in settings.devices.items()
-    }
+    if devices is None:
+        devices = {device_id: _device_config(device_id, device) for device_id, device in settings.devices.items()}
     return GatewayConfig(
         serial=serial,
         host=settings.host,

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
-from .config import to_gateway_config
+from .config import pending_restart_fields, to_gateway_config
 
 if TYPE_CHECKING:
     from scietex.hal.serial import ModbusGateway
@@ -97,40 +97,15 @@ def _last_seen_datetime(last_seen: float | None) -> datetime | None:
 def _pending_restart(worker: ModbusWorker, gateway: ModbusGateway) -> list[str]:
     """Return the settings the running gateway has not picked up.
 
-    The gateway is built once from the settings delivered at that moment and is
-    never rebuilt, so a later delivery is stored but inert until restart. The
-    desired settings live on the worker; the live ones on ``gateway.config``.
-    Comparing the two names the fields an operator must restart to apply.
+    The desired settings live on the worker; the live ones on
+    ``gateway.config``. A live device-table reload applies the device entries,
+    so only endpoint-level changes remain here; comparing the two names the
+    fields an operator must restart to apply.
     """
     settings = worker.modbus_settings
     if settings is None:
         return []
-    desired = to_gateway_config(settings)
-    live = gateway.config
-    pending = [
-        name
-        for name in ("host", "port", "default_framer", "allow_unknown_devices", "bus_retries")
-        if getattr(desired, name) != getattr(live, name)
-    ]
-    if desired.devices != live.devices:
-        pending.append("devices")
-    if _serial_differs(desired.serial, live.serial):
-        pending.append("serial")
-    if desired.circuit_breaker != live.circuit_breaker:
-        pending.append("circuit_breaker")
-    return pending
-
-
-def _serial_differs(desired: object, live: object) -> bool:
-    """Compare two serial configs field by field.
-
-    ``ModbusSerialConnectionConfig`` does not implement value equality: two
-    structurally identical instances compare unequal, so ``==`` would report a
-    pending restart on every snapshot. The fields below are the ones the gateway
-    actually opens the port with.
-    """
-    fields = ("port", "baudrate", "bytesize", "parity", "stopbits", "timeout")
-    return any(getattr(desired, name, None) != getattr(live, name, None) for name in fields)
+    return pending_restart_fields(to_gateway_config(settings), gateway.config)
 
 
 def build_telemetry(worker: ModbusWorker) -> ModbusGatewayTelemetry:

@@ -4,11 +4,12 @@ The service registers a `modbus` section with the framework's remote-config
 system. An operator can push Modbus settings at runtime over the framework's
 config channel (a Valkey key) instead of editing `modbus.yml` and restarting.
 
-The section is **declarative and restart-required**: applying it validates and
-stores the desired settings, but it never live-rebuilds the gateway. The serial
-port and TCP listener are process-lifetime resources — reopening the bus and
-rebinding the listener on a running worker is unsafe — so a running worker only
-logs that a restart is needed.
+The section is **declarative and mostly restart-required**: applying it validates
+and stores the desired settings. The serial port and TCP listener are
+process-lifetime resources — reopening the bus and rebinding the listener on a
+running worker is unsafe — so an endpoint change only logs that a restart is
+needed. The per-device routing table is the exception: the `gateway.reload`
+control command swaps it live (see below).
 
 ## How it is registered
 
@@ -37,12 +38,44 @@ then stores the settings.
 | Worker state | What happens on apply |
 | --- | --- |
 | **Before startup** (gateway not yet built) | Settings are stored; the gateway is built from them at startup. Logs `Stored Modbus settings for gateway startup`. |
-| **Running** (gateway already built) | Settings are validated and stored, but the gateway is **not** rebuilt. Logs a warning that a restart is required. |
+| **Running** (gateway already built) | Settings are validated and stored, but the gateway is not rebuilt. Logs a warning that endpoint changes need a restart and that `gateway.reload` applies device-table changes live. |
 
 Because the gateway is built **after** the framework applies its local and
 remote config, a remote `modbus` section pushed before startup is reflected in
-the gateway that starts. A section pushed after startup takes effect only on the
-next restart.
+the gateway that starts. A section pushed after startup is stored; its device
+table takes effect on `gateway.reload`, its endpoint fields on the next restart.
+
+### `gateway.reload`
+
+The `gateway.reload` control task re-applies the **device table** without a
+restart. It re-reads the merged `modbus` settings through the same
+`current_config_settings` accessor startup builds from, diffs the device entries
+against the live gateway, and:
+
+- **adds** a new device (constructs and starts its runtime),
+- **removes** a dropped device (drops and releases its runtime),
+- **rebuilds** a changed device (replaces only that runtime),
+- leaves an **unchanged** device serving with the exact runtime object it
+  already had.
+
+The swap runs under the gateway's bus lock, the same lock every request holds
+for its transaction, so a reload cannot drop a runtime under a live request. A
+device whose runtime fails to construct is reported in `errors` and does not
+abort the others. The request takes no parameters; the result payload is JSON:
+
+```json
+{
+  "applied": true,
+  "added": 1, "added_devices": [3],
+  "removed": 0, "removed_devices": [],
+  "rebuilt": 0, "rebuilt_devices": [],
+  "unchanged": 2, "unchanged_devices": [1, 2],
+  "errors": [], "restart_required": [], "error": ""
+}
+```
+
+`restart_required` lists endpoint settings that still differ and need a restart.
+A reload with no changes is a no-op and logs one DEBUG line.
 
 ## Settings precedence
 
@@ -84,16 +117,19 @@ remote, or both (`target`).
 
 ## Restart-required fields
 
-Every field in `ModbusServiceSettings` is restart-required, because the whole
-gateway is rebuilt from it:
+The endpoint fields are restart-required, because they are baked into the
+running gateway at construction:
 
 - `serial.*` — the serial port is opened once at startup.
 - `host` / `port` — the TCP listener is bound once at startup.
-- `default_framer`, `devices`, `allow_unknown_devices`, `bus_retries` — baked
-  into the `GatewayConfig` at construction.
+- `default_framer`, `allow_unknown_devices`, `bus_retries` — captured by the
+  `GatewayConfig` at construction.
+- `circuit_breaker.*` — captured by the running gateway.
 
 A remote apply of any of these validates and stores the value, but the running
 gateway keeps its original configuration until the process restarts.
+`devices` is **not** in this list: its entries are applied live by
+`gateway.reload`.
 
 ## Security
 
