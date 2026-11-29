@@ -8,8 +8,9 @@ The section is **declarative and mostly restart-required**: applying it validate
 and stores the desired settings. The serial port and TCP listener are
 process-lifetime resources — reopening the bus and rebinding the listener on a
 running worker is unsafe — so an endpoint change only logs that a restart is
-needed. The per-device routing table is the exception: the `gateway.reload`
-control command swaps it live (see below).
+needed. The per-device routing table is the exception: a device-table change is
+applied live on every apply, and the `gateway.reload` control command re-applies
+it on demand for diagnostics.
 
 ## How it is registered
 
@@ -38,17 +39,19 @@ then stores the settings.
 | Worker state | What happens on apply |
 | --- | --- |
 | **Before startup** (gateway not yet built) | Settings are stored; the gateway is built from them at startup. Logs `Stored Modbus settings for gateway startup`. |
-| **Running** (gateway already built) | Settings are validated and stored, but the gateway is not rebuilt. Logs a warning that endpoint changes need a restart and that `gateway.reload` applies device-table changes live. |
+| **Running** (gateway already built) | Settings are validated and stored. A changed device table schedules a live swap in the running gateway; one warning names the endpoint fields that still need a restart. |
 
 Because the gateway is built **after** the framework applies its local and
 remote config, a remote `modbus` section pushed before startup is reflected in
 the gateway that starts. A section pushed after startup is stored; its device
-table takes effect on `gateway.reload`, its endpoint fields on the next restart.
+table is applied live, its endpoint fields on the next restart.
 
 ### `gateway.reload`
 
-The `gateway.reload` control task re-applies the **device table** without a
-restart. It re-reads the merged `modbus` settings through the same
+The `gateway.reload` control task is the **manual** path: it re-applies the
+device table without waiting for an apply, which is useful for diagnostics or
+after a plugin became resolvable. A normal settings apply runs the same swap
+automatically. It re-reads the merged `modbus` settings through the same
 `current_config_settings` accessor startup builds from, diffs the device entries
 against the live gateway, and:
 
@@ -128,8 +131,8 @@ running gateway at construction:
 
 A remote apply of any of these validates and stores the value, but the running
 gateway keeps its original configuration until the process restarts.
-`devices` is **not** in this list: its entries are applied live by
-`gateway.reload`.
+`devices` is **not** in this list: its entries are applied live on every apply
+(and by `gateway.reload` on demand).
 
 ## Security
 

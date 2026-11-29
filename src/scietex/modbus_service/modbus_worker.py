@@ -4,11 +4,12 @@
 listener. Because the TCP ``port`` is unset by default, a worker that has not
 yet received a configuration starts with no gateway and keeps its heartbeat
 alive (discoverable, ``configured=false``); the first remote-config ``modbus``
-delivery with a configured port then live-builds the gateway. Later deliveries
-are applied by the ``gateway.reload`` command: the per-device routing table is
-swapped live, while endpoint changes (serial bus, TCP listener) stay
-restart-required. A ``Telemetry`` manager publishes a gateway snapshot every 2 s
-so the UI can observe the configured/live state.
+delivery with a configured port then live-builds the gateway. A later delivery
+stores the settings and, when the device table changed, schedules a live swap
+of that table in the running gateway; endpoint changes (serial bus, TCP
+listener) stay restart-required. The ``gateway.reload`` control task re-applies
+the table on demand for diagnostics. A ``Telemetry`` manager publishes a
+gateway snapshot every 2 s so the UI can observe the configured/live state.
 """
 
 import asyncio
@@ -49,6 +50,11 @@ from .task_handlers import (
 )
 from .telemetry import TELEMETRY_INTERVAL, TELEMETRY_TTL, build_telemetry
 
+#: Operator-facing names for restart-required fields whose gateway config key
+#: does not say what an operator actually restarts. The rest (``host``,
+#: ``port``, ``default_framer``, ...) are already descriptive.
+_RESTART_FIELD_LABELS = {"serial": "serial parameters"}
+
 
 class ModbusWorker(ValkeyWorker):
     """A `ValkeyWorker` that runs a serial<->TCP Modbus gateway.
@@ -64,8 +70,9 @@ class ModbusWorker(ValkeyWorker):
     and waits for a remote delivery. The first delivery with a configured port
     (whether at startup through L2/L3, or at runtime through the ``config:*``
     channel) builds and starts the gateway. Once built, the bus and listener are
-    process-lifetime resources, but the device table can be re-applied live with
-    `reload_gateway` (exposed as the ``gateway.reload`` control task).
+    process-lifetime resources, but a settings apply re-applies the device table
+    live; `reload_gateway` (exposed as the ``gateway.reload`` control task) does
+    the same on demand.
     """
 
     def __init__(self, config: ValkeyWorkerConfig | None = None, *, client_factory=None, theme=None) -> None:
@@ -82,6 +89,9 @@ class ModbusWorker(ValkeyWorker):
         # Runtime live-build task scheduled by the sync apply hook, awaited by
         # tests and reused on a restart to avoid a double build.
         self._pending_build: asyncio.Task[bool] | None = None
+        # Newest live device-table reload scheduled by the sync apply hook. A
+        # later apply replaces it, which is how a superseded reload is detected.
+        self._reload_task: asyncio.Task[GatewayReloadResult | None] | None = None
         # Telemetry encoding is done with an encoder owned here (the framework's
         # ``__encoder`` is private), and the key is resolved once at
         # construction.
@@ -156,6 +166,13 @@ class ModbusWorker(ValkeyWorker):
 
     async def cleanup(self) -> None:
         """Tear down the gateway, then the framework resources."""
+        reload_task, self._reload_task = self._reload_task, None
+        if reload_task is not None and not reload_task.done():
+            reload_task.cancel()
+            try:
+                await reload_task
+            except asyncio.CancelledError:
+                pass
         await self._stop_gateway()
         await super().cleanup()
 
@@ -210,23 +227,14 @@ class ModbusWorker(ValkeyWorker):
     async def reload_gateway(self) -> GatewayReloadResult:
         """Re-apply the device table of the running gateway without a restart.
 
+        Manual escape hatch, exposed as the ``gateway.reload`` control task; a
+        settings apply reconciles the table through the same
+        `_apply_device_table`. Both paths hold the bus lock while they diff and
+        swap, the same lock every request holds for its transaction, so a reload
+        cannot drop a runtime while a request is using it.
+
         The idle half of the gateway — the serial bus and the TCP listener — is
-        a process-lifetime resource and stays untouched. Only the per-device
-        routing table is swapped: added devices get a fresh runtime, removed
-        devices are dropped, changed entries are rebuilt, and an unchanged entry
-        keeps the exact runtime object it was already serving with.
-
-        The desired settings are read through `current_config_settings`, the same
-        merged accessor `initialize` builds the gateway from; a remote
-        ``config:apply`` has already updated that merge and this worker's
-        ``_settings`` before the reload runs. Device entries are built tolerantly
-        (`build_device_configs`), so one entry whose plugin fails to construct is
-        reported and the rest are still applied.
-
-        The table swap runs under the gateway's bus lock, the same lock every
-        request holds for its transaction. A reload therefore cannot drop a
-        runtime while a request is using it, and a request cannot observe a
-        half-swapped table.
+        a process-lifetime resource and stays untouched.
 
         Returns:
             A `GatewayReloadResult` with per-action counts, the affected device
@@ -236,12 +244,75 @@ class ModbusWorker(ValkeyWorker):
         gateway = self._gateway
         if gateway is None:
             return GatewayReloadResult(applied=False, error="No running gateway to reload")
+        async with gateway._lock:
+            settings = self._desired_settings()
+            if settings is None:
+                return GatewayReloadResult(applied=False, error="No configured Modbus settings to reload")
+            return self._apply_device_table(gateway, settings)
 
+    async def _reload_devices(self) -> GatewayReloadResult | None:
+        """Apply the newest stored device table after a settings apply.
+
+        Scheduled from the synchronous config hook, so the gateway may be gone
+        by the time it runs. Inside the bus lock it reads ``self._settings``
+        rather than the settings captured at scheduling time: two rapid applies
+        replace the task handle, the older coroutine sees it is no longer
+        current and returns without touching the table, and the newer one
+        applies whatever was stored last. `_apply_device_table` no-ops when that
+        already matches the live table.
+        """
+        gateway = self._gateway
+        if gateway is None:
+            return None
+        current = asyncio.current_task()
+        async with gateway._lock:
+            if self._reload_task is not current:
+                self.logger.debug("Scheduled device-table reload superseded; nothing applied")
+                return None
+            settings = self._settings
+            if settings is None or settings.port is None:
+                return None
+            return self._apply_device_table(gateway, settings)
+
+    def _schedule_device_reload(self) -> None:
+        """Schedule a live device-table reload from the synchronous config hook.
+
+        The hook runs inside the framework's config-reload path and must return
+        without waiting for the bus, so the swap runs as a task on the worker's
+        loop. Keeping only the newest handle is the supersession mechanism: a
+        later apply replaces the handle, or clears it when its table already
+        matches the live one, and a reload seeing itself no longer current
+        returns without touching the table.
+
+        Raises:
+            RuntimeError: When no loop is running (a direct call from a
+                synchronous test); the hook then falls back to storing only.
+        """
+        self._reload_task = asyncio.get_running_loop().create_task(self._reload_devices())
+
+    def _desired_settings(self) -> ModbusServiceSettings | None:
+        """Settings a manual reload should apply, or `None` when unusable.
+
+        `current_config_settings` is the same merged accessor `initialize`
+        builds from; a bare worker (tests, or a section that never resolved)
+        falls back to the stored copy.
+        """
         resolved = self.current_config_settings(MODBUS_SECTION)
         settings = cast(ModbusServiceSettings, resolved) if resolved is not None else self._settings
         if settings is None or settings.port is None:
-            return GatewayReloadResult(applied=False, error="No configured Modbus settings to reload")
+            return None
+        return settings
 
+    def _apply_device_table(self, gateway: ModbusGateway, settings: ModbusServiceSettings) -> GatewayReloadResult:
+        """Diff the desired device table against the live one and swap it.
+
+        The caller must hold ``gateway._lock`` so the diff and the swap are one
+        atomic step against the request path. Device entries are built tolerantly
+        (`build_device_configs`), so one entry whose plugin fails to construct is
+        reported and the rest are still applied: added devices get a fresh
+        runtime, removed devices are released, changed entries are replaced, and
+        an unchanged entry keeps the exact runtime object it was serving with.
+        """
         desired_devices, build_errors = build_device_configs(settings)
         errors = [GatewayReloadDeviceError(device_id=device_id, error=reason) for device_id, reason in build_errors]
         try:
@@ -262,9 +333,6 @@ class ModbusWorker(ValkeyWorker):
             device_id for device_id in desired_ids & live_ids if desired_devices[device_id] != live_devices[device_id]
         }
 
-        # Build replacement runtimes before taking the bus lock: plugin import
-        # and translator construction must not extend the window in which
-        # requests queue behind the reload.
         new_runtimes: dict[int, object] = {}
         for device_id in sorted(added_ids | changed_ids):
             try:
@@ -280,22 +348,21 @@ class ModbusWorker(ValkeyWorker):
         # entries whose new config failed (those keep their previous runtime).
         unchanged = sorted((live_ids & (desired_ids | failed_ids)) - set(rebuilt))
 
-        async with gateway._lock:
-            for device_id in sorted(removed_ids):
-                runtime = gateway._devices.pop(device_id, None)
-                live_devices.pop(device_id, None)
-                self._dispose_runtime(device_id, runtime)
-            for device_id in added:
-                gateway._devices[device_id] = new_runtimes[device_id]
-                live_devices[device_id] = desired_devices[device_id]
-            for device_id in rebuilt:
-                previous = gateway._devices.get(device_id)
-                gateway._devices[device_id] = new_runtimes[device_id]
-                live_devices[device_id] = desired_devices[device_id]
-                self._dispose_runtime(device_id, previous)
-            gateway.config.devices.clear()
-            gateway.config.devices.update(live_devices)
-            self._refresh_request_pdus()
+        for device_id in sorted(removed_ids):
+            runtime = gateway._devices.pop(device_id, None)
+            live_devices.pop(device_id, None)
+            self._dispose_runtime(device_id, runtime)
+        for device_id in added:
+            gateway._devices[device_id] = new_runtimes[device_id]
+            live_devices[device_id] = desired_devices[device_id]
+        for device_id in rebuilt:
+            previous = gateway._devices.get(device_id)
+            gateway._devices[device_id] = new_runtimes[device_id]
+            live_devices[device_id] = desired_devices[device_id]
+            self._dispose_runtime(device_id, previous)
+        gateway.config.devices.clear()
+        gateway.config.devices.update(live_devices)
+        self._refresh_request_pdus()
 
         self._settings = settings
         restart_required = pending_restart_fields(desired_config, gateway.config)
@@ -364,29 +431,65 @@ class ModbusWorker(ValkeyWorker):
         An unconfigured delivery (``port`` unset) is stored and logged as waiting.
         A configured delivery is validated through the conversion seam first — a
         bad device id, framer, or plugin path raises, which the framework reports
-        as a failed apply. On a running gateway the change is only stored and
-        logged as restart-required; on a waiting worker it triggers the
-        "waiting → configured" transition by building the gateway live.
+        as a failed apply. On a running gateway a device-table change schedules a
+        live reload; the endpoint fields (bus, listener, default framer,
+        unknown-device policy, bus retries, circuit breaker) keep their stored
+        value until the process restarts. On a waiting worker the delivery
+        triggers the "waiting → configured" transition by building the gateway
+        live.
 
         The hook is synchronous (the framework invokes it inline, not awaited),
-        so the live build is scheduled as a background task on the running loop
-        rather than awaited here. During startup the hook runs before
-        `initialize` builds the gateway, so it only stores — `initialize` builds
-        from the final merged settings to avoid a double build.
+        so both the live build and the device-table reload are scheduled as tasks
+        on the running loop rather than awaited here: blocking would hold the
+        framework's config-reload lock for a full bus transaction. During startup
+        the hook runs before `initialize` builds the gateway, so it only stores —
+        `initialize` builds from the final merged settings to avoid a double
+        build.
         """
         if settings.port is None:
             self._settings = settings
             self.logger.info("No Modbus configuration delivered; waiting for remote configuration")
             return
 
-        to_gateway_config(settings)  # validates; raises on bad config
+        desired = to_gateway_config(settings)  # validates; raises on bad config
         self._settings = settings
 
-        if self._gateway is not None:
-            self.logger.warning(
-                "Modbus settings applied; restart required for endpoint changes. "
-                "Run gateway.reload to apply device-table changes live."
-            )
+        gateway = self._gateway
+        if gateway is not None:
+            restart_fields = [
+                _RESTART_FIELD_LABELS.get(name, name)
+                for name in pending_restart_fields(desired, gateway.config)
+                if name != "devices"
+            ]
+            device_note: str | None = None
+            stored_only = False
+            if desired.devices != gateway.config.devices:
+                try:
+                    self._schedule_device_reload()
+                    device_note = "device-table change queued for live apply"
+                except RuntimeError:
+                    # No loop means no worker is running the hook: a direct
+                    # synchronous call. Storing is the most that can be done.
+                    device_note = "device-table change stored but not applied (no running event loop)"
+                    stored_only = True
+            elif self._reload_task is not None and not self._reload_task.done():
+                # The newer table already matches the live one, so a reload
+                # still pending from an earlier apply must not resurrect that
+                # earlier table. Clearing the handle makes it see itself as
+                # superseded and return without work.
+                self._reload_task = None
+
+            notes = ["Modbus settings applied"]
+            if device_note:
+                notes.append(device_note)
+            if restart_fields:
+                notes.append(f"restart required for: {', '.join(restart_fields)}")
+            else:
+                notes.append("no restart required")
+            if restart_fields or stored_only:
+                self.logger.warning("%s", "; ".join(notes))
+            else:
+                self.logger.info("%s", "; ".join(notes))
             return
 
         if not self._startup_complete:

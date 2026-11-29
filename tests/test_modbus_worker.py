@@ -4,6 +4,7 @@ import logging
 import os
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -35,6 +36,7 @@ from scietex.modbus_service.config import (
     ModbusDeviceSettings,
     ModbusSerialSettings,
     ModbusServiceSettings,
+    to_gateway_config,
 )
 from scietex.modbus_service.modbus_worker import ModbusWorker
 
@@ -267,15 +269,16 @@ async def test_gateway_recovers_when_permissions_restored(tmp_path, monkeypatch,
 
 
 def test_apply_hook_updates_settings_and_warns_on_running_gateway(tmp_path, caplog) -> None:
-    """The apply hook stores settings and warns (no rebuild) when the gateway is up."""
+    """The apply hook stores settings and names the restart-required fields."""
     worker = _make_worker(tmp_path)
-    worker._gateway = object()  # the hook only checks non-None; no methods are called
-    settings = ModbusServiceSettings(port=5020)
+    live_settings = ModbusServiceSettings(port=5020)
+    worker._gateway = SimpleNamespace(config=to_gateway_config(live_settings))
+    settings = ModbusServiceSettings(port=5020, host="10.0.0.1")
 
     worker._apply_modbus_settings(settings)
 
     assert worker.modbus_settings is settings
-    assert any("restart required" in record.message for record in caplog.records)
+    assert any("restart required for: host" in record.message for record in caplog.records)
 
 
 def test_apply_hook_logs_waiting_when_port_unset(tmp_path, caplog) -> None:

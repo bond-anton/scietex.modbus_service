@@ -10,6 +10,7 @@ request path.
 import asyncio
 import logging
 import socket
+from types import SimpleNamespace
 from uuid import uuid4
 
 import msgspec
@@ -21,6 +22,7 @@ from scietex.modbus_service.config import (
     ModbusDeviceSettings,
     ModbusSerialSettings,
     ModbusServiceSettings,
+    to_gateway_config,
 )
 from scietex.modbus_service.modbus_worker import ModbusWorker
 from scietex.modbus_service.task_handlers import (
@@ -325,3 +327,142 @@ async def test_reload_handler_reports_counts_and_errors(tmp_path) -> None:
     decoded = msgspec.json.decode(result.payload, type=GatewayReloadResult)
     assert decoded.added == 1
     assert decoded.added_devices == [7]
+
+
+@pytest.mark.asyncio
+async def test_settings_apply_adds_a_device_without_a_control_task(tmp_path, caplog) -> None:
+    """A device-table change reaches the live table from the apply hook alone."""
+    settings = _settings({1: ModbusDeviceSettings(framer="RTU")})
+    worker = await _started_worker(tmp_path, settings)
+    try:
+        before = _devices(worker)
+        new_settings = msgspec.structs.replace(
+            settings,
+            devices={1: ModbusDeviceSettings(framer="RTU"), 2: ModbusDeviceSettings(framer="ASCII")},
+        )
+
+        with caplog.at_level(logging.INFO):
+            worker._apply_modbus_settings(new_settings)
+            assert worker._reload_task is not None
+            result = await worker._reload_task
+
+        assert result is not None
+        assert result.added_devices == [2]
+        assert 2 in worker.gateway._devices
+        assert worker.gateway._devices[1] is before[1]
+        reload_logs = [record for record in caplog.records if "Gateway device table reloaded" in record.message]
+        assert len(reload_logs) == 1
+        assert reload_logs[0].levelno == logging.INFO
+        assert "added=1" in reload_logs[0].message
+        assert "unchanged=1" in reload_logs[0].message
+    finally:
+        await worker.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_settings_apply_with_only_endpoint_changes_schedules_nothing(tmp_path, caplog) -> None:
+    """An apply that only changes restart-required fields does not schedule a reload."""
+    settings = _settings({1: ModbusDeviceSettings(framer="RTU")})
+    worker = await _started_worker(tmp_path, settings)
+    try:
+        new_settings = msgspec.structs.replace(settings, port=_free_port())
+
+        with caplog.at_level(logging.WARNING):
+            worker._apply_modbus_settings(new_settings)
+
+        assert worker._reload_task is None
+        assert worker.gateway.config.devices.keys() == {1}
+        assert any("restart required for: port" in record.message for record in caplog.records)
+    finally:
+        await worker.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_second_apply_reverting_the_map_supersedes_the_pending_reload(tmp_path, caplog) -> None:
+    """The superseded reload does no work and the newest apply wins."""
+    settings = _settings({1: ModbusDeviceSettings(framer="RTU")})
+    worker = await _started_worker(tmp_path, settings)
+    try:
+        before = _devices(worker)
+        disposed: list[int] = []
+        worker._dispose_runtime = lambda device_id, runtime: disposed.append(device_id)
+
+        with caplog.at_level(logging.DEBUG):
+            # Hold the bus lock so both applies land while neither reload has
+            # started; the second apply is what decides the outcome.
+            await worker.gateway._lock.acquire()
+            try:
+                worker._apply_modbus_settings(
+                    msgspec.structs.replace(
+                        settings,
+                        devices={1: ModbusDeviceSettings(framer="RTU"), 2: ModbusDeviceSettings(framer="RTU")},
+                    )
+                )
+                first = worker._reload_task
+                assert first is not None
+                worker._apply_modbus_settings(settings)  # reverts to the live table
+            finally:
+                worker.gateway._lock.release()
+            await first
+
+        assert set(worker.gateway._devices) == {1}
+        assert worker.gateway._devices[1] is before[1]
+        assert disposed == []
+        superseded = [record for record in caplog.records if "superseded" in record.message]
+        assert len(superseded) == 1
+        assert superseded[0].levelno == logging.DEBUG
+    finally:
+        await worker.cleanup()
+
+
+def test_settings_apply_before_startup_only_stores(tmp_path) -> None:
+    """An apply before the gateway is running keeps today's store-only behaviour."""
+    worker = _make_worker(tmp_path)
+    settings = _settings({1: ModbusDeviceSettings(framer="RTU")})
+
+    worker._apply_modbus_settings(settings)
+
+    assert worker.modbus_settings is settings
+    assert worker.gateway is None
+    assert worker._reload_task is None
+
+
+def test_settings_apply_without_a_running_loop_does_not_raise(tmp_path, caplog) -> None:
+    """A direct synchronous call stores the settings and reports the fallback."""
+    live = _settings({1: ModbusDeviceSettings(framer="RTU")})
+    worker = _make_worker(tmp_path)
+    worker._settings = live
+    worker._gateway = SimpleNamespace(config=to_gateway_config(live))
+    new_settings = msgspec.structs.replace(
+        live,
+        devices={1: ModbusDeviceSettings(framer="RTU"), 2: ModbusDeviceSettings(framer="RTU")},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        worker._apply_modbus_settings(new_settings)
+
+    assert worker.modbus_settings is new_settings
+    assert worker._reload_task is None
+    assert any("no running event loop" in record.message for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_automatic_reload_still_reports_non_device_restart_fields(tmp_path) -> None:
+    """After the automatic swap, endpoint changes are still named."""
+    settings = _settings({1: ModbusDeviceSettings(framer="RTU")})
+    worker = await _started_worker(tmp_path, settings)
+    try:
+        new_settings = msgspec.structs.replace(
+            settings,
+            host="127.0.0.2",
+            devices={1: ModbusDeviceSettings(framer="RTU"), 2: ModbusDeviceSettings(framer="RTU")},
+        )
+
+        worker._apply_modbus_settings(new_settings)
+        result = await worker._reload_task
+
+        assert result is not None
+        assert result.added_devices == [2]
+        assert result.restart_required == ["host"]
+    finally:
+        await worker.cleanup()
